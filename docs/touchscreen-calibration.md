@@ -1,61 +1,80 @@
-# 3DS Linux — тачскрин: калибровка + оверлей отпечатков
+# Touchscreen and on-screen keyboard
 
-## Что изменено
-Один файл: `kernel/drivers/platform/nintendo3ds/tsc/touch.c`
-(экранная клавиатура и тач целиком живут в этом драйвере ядра — не в userspace).
+Both live in the kernel driver `drivers/platform/nintendo3ds/tsc/touch.c`, not
+in userspace. That is deliberate: the console has no keyboard, so the machine
+has to be usable from a bare console before any userspace input stack exists —
+including at a shell prompt on a system whose storage has not mounted.
 
-### Исправлен корень проблемы «нажатия не совпадают»
-Старый код делал `screen = raw * 320/4095` и **игнорировал** DT-свойства
-`touchscreen-swapped-x-y` / `touchscreen-inverted-y`. Теперь:
-- координаты проходят через афинную калибровку `touch_raw_to_screen()`
-  (min/max по каждой сырой оси + swap + invert);
-- swap/invert берутся из device tree в `probe` (наконец-то применяются);
-- все коэффициенты — writable `module_param`, меняются в рантайме без пересборки.
+Parameters are under `/sys/module/ctr_touch/parameters/`, and the same names
+work on the boot command line as `ctr_touch.<name>=...`.
 
-### Добавлен режим калибровки/диагностики (как «показывать касания» в Android)
-Прячет клавиатуру, рисует мишени по углам+центру, живой курсор-кружок,
-цветной трейл линиями, вверху — числа `raw`/`scr` и захваченные `cap` min/max.
-Пока водишь стилусом — драйвер сам ловит крайние сырые значения.
+## What was wrong before
 
-## Параметры (sysfs)
-`/sys/module/ctr_touch/parameters/`
-- `calib`        — 1: войти в режим калибровки; 0: выйти (и **применить** захват)
-- `cal_apply`    — запись 1: применить текущий захват в cal_* немедленно
-- `cal_x_min/max`, `cal_y_min/max` — сырые границы АЦП по осям
-- `cal_swap_xy`, `cal_invert_x`, `cal_invert_y` — ориентация
+The old code mapped raw ADC to screen with a single `raw * 320 / 4095` and
+ignored the device-tree properties `touchscreen-swapped-x-y` and
+`touchscreen-inverted-y` entirely. Taps landed nowhere near where you touched.
 
-Их же можно задать в cmdline загрузчика: `ctr_touch.calib=1`, `ctr_touch.cal_invert_x=1` и т.д.
+Now the panel is described by a proper affine transform, the swap/invert hints
+from the device tree are actually read at probe, and every coefficient is a
+writable module parameter — so calibration can be corrected on a running system
+without rebuilding anything.
 
-## Как калибровать (на железе)
+## Calibrating
+
 ```sh
-echo 1 > /sys/module/ctr_touch/parameters/calib   # клавиатура скрыта, видны мишени
-# стилусом медленно проведи во ВСЕ 4 угла и по краям (драйвер ловит min/max)
-echo 0 > /sys/module/ctr_touch/parameters/calib   # выход + авто-применение захвата
-# проверь клавиатуру. Если оси перепутаны/зеркальны — поправь ориентацию:
-echo 1 > /sys/module/ctr_touch/parameters/cal_invert_x    # пример
-cat /sys/module/ctr_touch/parameters/cal_x_min            # посмотреть текущее
+echo 1 > /sys/module/ctr_touch/parameters/calib
 ```
-Чтобы сохранить между перезагрузками — либо пропиши найденные значения в
-cmdline загрузчика (`firm_linux_loader`), либо в init-скрипт rootfs
-(`echo ... > /sys/module/ctr_touch/parameters/...` при старте).
 
-## Сборка (Docker, проверено — собирает zImage начисто)
-Для `zImage` нужен только arm(32) кросс-gcc; musl/bootlin-тулчейн и rootfs.cpio.gz НЕ нужны
-(initramfs не вшит, rootfs грузит загрузчик отдельно). Образ `Dockerfile` рядом.
+The keyboard hides and a calibration grid appears: targets to tap, a live
+cursor, and the raw/screen numbers on screen while you work. Tap the targets.
+
 ```sh
-cd 3ds-linux
-docker build -t 3dslinux-build .
-# ВАЖНО: поднять лимит дескрипторов, иначе параллельная сборка падает с
-# "Too many open files" (дефолт Docker Desktop на macOS слишком мал)
-docker run --rm --ulimit nofile=1048576:1048576 -v "$PWD/kernel:/src" 3dslinux-build \
-    bash -c "make nintendo3ds_defconfig && make -j\$(nproc) zImage"
-# результат: kernel/arch/arm/boot/zImage
+echo 0 > /sys/module/ctr_touch/parameters/calib
 ```
-На SD: заменить `zImage` этим файлом. DTB (`nintendo3ds_ctr.dtb` для old 3DS) менять не нужно —
-драйвер уже читает существующие DT-свойства. firm_linux_loader и arm9linuxfw.bin трогать не надо.
 
-Собранный образ этой правки уже лежит в `3ds-linux/zImage-touch-calib`.
+Leaving calibration computes and applies the transform. The axis swap and
+mirroring are derived from the corner taps rather than asked for, so a panel
+mounted in any orientation resolves itself.
 
-## Проверить на живой консоли
-- Клавиша должна срабатывать там, куда реально тыкаешь (не «мимо»).
-- `dmesg | grep 3dstsc` покажет строку `calibration applied: x[..] y[..] ...` после выхода из calib.
+Calibration does **not** start on its own at boot. The driver probes well
+before userspace has mounted storage, so self-calibrating would flash the grid
+every boot *before* a saved calibration could possibly be read back. It boots
+to the keyboard on a rough linear fallback instead, and waits to be told.
+
+## Saving and restoring it
+
+The whole calibration is one opaque blob, so it can be round-tripped in two
+commands:
+
+```sh
+# save, once you are happy with it
+cat /sys/module/ctr_touch/parameters/cal_blob > /media/store/linux/touchcal.txt
+
+# restore, e.g. from an init script
+cat /media/store/linux/touchcal.txt > /sys/module/ctr_touch/parameters/cal_blob
+```
+
+On restore the driver logs `calibration loaded from blob (valid=1)`.
+
+The individual coefficients are exposed too, if you would rather set them by
+hand or pass them on the kernel command line:
+
+| parameter | meaning |
+|---|---|
+| `cal_x_src`, `cal_y_src` | which raw axis feeds each screen axis (this is where the swap lives) |
+| `cal_x_mul`, `cal_y_mul` | scale, fixed point, `1 << 16` = 1.0 (negative mirrors the axis) |
+| `cal_x_add`, `cal_y_add` | offset |
+| `cal_valid` | whether a calibration has been computed or loaded |
+
+## Other controls
+
+| parameter | what it does |
+|---|---|
+| `show_touch` | draw a dot at every touch point. Off by default — drawing them forces a full-screen redraw on each stroke, and panel noise made that fire constantly, repainting the screen visibly. Key presses flash the pressed cap instead |
+| `focus_bottom` | where the physical buttons (d-pad, circle pad, A) are routed — the bottom screen's keyboard, or the top screen |
+
+## Using the keyboard
+
+It is drawn on the bottom screen and driven by the stylus; the d-pad and A
+button move and press, so it works without touch as well. There is nothing to
+start — it is up as soon as the driver probes.

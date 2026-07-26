@@ -53,7 +53,7 @@ about.
 | **I²C / SPI / GPIO / PXI** | Including I²C transfers from atomic context, which the console path needs |
 | **Serial console** | Over an SC16IS7xx I²C bridge: full boot log, live messages and oops backtraces from a machine with no UART of its own |
 | **SDIO** | Stable under load — edge-triggered IRQ losses, multi-segment PIO and abandoned requests all handled; idle CPU with wireless up went from ~40 % to under 1 % |
-| **Wireless: scanning** | AR6014 comes up, firmware uploads, and a scan returns every AP a laptop sees from the same spot — BSSID, channel, rates, RSN/WPA2 — through the standard WEXT path |
+| **Wireless: scanning** | AR6014 comes up, firmware uploads, and a scan returns every AP a laptop sees from the same spot — BSSID, channel, rates, RSN/WPA2, all genuine. The signal level is **not**: this build never emits the event that carries scan results, so they are read out of the chip's memory and RSSI is invented ([why](docs/wireless-usage.md#scanning)) |
 
 ### Not working yet
 
@@ -69,6 +69,65 @@ about.
 | **cfg80211 / nl80211** | The wireless driver is WEXT-only; modern userspace wants nl80211 |
 | **`reboot`** | Hangs. Use `poweroff` and power-cycle |
 | **Staged wireless tools** | `iwlist`, `iwconfig`, `wpa_supplicant`, `wpa_cli` as built for this rootfs segfault at startup — `iwconfig` with no arguments crashes before it opens a socket, so it is their toolchain/ABI, not the driver. The driver is exercised through module parameters and the WMI trace instead |
+
+## Using it
+
+Concrete commands rather than prose. The full versions, with the reasoning, are
+in the linked documents.
+
+### Touchscreen and keyboard
+
+The on-screen keyboard lives in the kernel driver and is up as soon as it
+probes — there is nothing to start. The console has no keyboard, so it has to
+be usable before any userspace input stack exists.
+
+Calibration is guided and runs on a live system:
+
+```sh
+echo 1 > /sys/module/ctr_touch/parameters/calib   # grid appears, tap the targets
+echo 0 > /sys/module/ctr_touch/parameters/calib   # computes and applies
+cat /sys/module/ctr_touch/parameters/cal_blob > /media/store/linux/touchcal.txt
+```
+
+Restore it later by writing that file back to `cal_blob`. The axis swap and
+mirroring are derived from the corner taps, so a panel mounted in any
+orientation resolves itself — [details](docs/touchscreen-calibration.md).
+
+### Wireless
+
+The staged `iwlist`/`wpa_supplicant` binaries segfault at startup (their
+toolchain, not the driver), so the driver is driven through module parameters:
+
+```sh
+P=/sys/module/ath6kl/parameters
+echo -n /media/store/linux/firmware > /sys/module/firmware_class/parameters/path
+insmod /media/store/linux/ath6kl.ko ifname=wlan0
+ifconfig wlan0 up
+
+echo 1 > $P/ar6014_scan                  # scan; results land in the normal place
+
+printf 'MyNetwork' > $P/ar6014_conn_ssid # attempt to associate
+echo 2437          > $P/ar6014_conn_chan
+echo 1             > $P/ar6014_connect   # -> NO_NETWORK_AVAIL, see below
+```
+
+Two limits worth knowing before reading anything into the results:
+
+* **Scan results do not come from the firmware.** This build never emits the
+  standard event that carries them, so the driver reads the beacon frames out
+  of the chip's own memory and injects them. BSSID, channel, rates and
+  RSN/WPA2 are genuine; **the signal level is invented** — a flat −50 dBm for
+  every network, because the per-AP RSSI has not been decoded.
+* **Association always fails**, 1.5 s in, on open and WPA2 alike.
+
+Watching the chip's own debug log is how most of this was worked out:
+
+```sh
+echo 40 > $P/ar6014_trace_budget
+echo 5  > $P/ar6014_trace     # 1 = command/event ids, 4 = firmware debug log
+```
+
+[Full usage and limits](docs/wireless-usage.md).
 
 ## The firmware blob, and why the build stops
 
@@ -112,6 +171,34 @@ Where every file goes on the SD card, how to bring wireless up by hand, and two
 things about writing to these cards that are worth knowing before you lose an
 evening to them: [docs/sd-card-layout.md](docs/sd-card-layout.md).
 
+## What is left, and how big it is
+
+Association is the next step, not the last one. Stated plainly, because it
+decides whether this is worth picking up:
+
+1. **Association.** Ten structural hypotheses tested and closed. The firmware
+   parses our connect command correctly — verified by reading its own parsed
+   copy back out of chip memory — hears the beacons, and still does not match.
+   The matching logic is in the chip's **boot ROM**, which the diagnostic
+   window cannot read, so it cannot be disassembled. The way forward is the one
+   that already worked once: find what the connection manager reads out of RAM
+   and supply what is missing.
+2. **If connect turns out to be Nintendo-private.** The scan path already is.
+   Recovering a private command means reverse-engineering `NWM`, the console's
+   own wireless module: 348 KB of ARM Thumb, no symbols.
+3. **Keys and the data path.** Association is not a working network. Cipher
+   keys, endpoint mapping, TX/RX under load — any of which may differ in this
+   build the way the event structures already do.
+4. **WPA3.** Consumer APs increasingly run WPA2/WPA3 transition mode. This
+   firmware predates SAE; whether it can associate at all is untested.
+5. **Throughput and stability.** No traffic has ever been run.
+6. **cfg80211.** WEXT is deprecated; modern userspace wants nl80211.
+7. **GPU, stereoscopic 3D, audio, camera, the second core.** Not started.
+
+None of this is blocked on hardware access or on missing documentation for the
+chip family — AR6k is well documented and mainline carries a driver. It is
+blocked on one customised firmware whose connect path sits in unreadable ROM.
+
 ## Documentation
 
 A working record rather than a manual — written while the work was going on and
@@ -122,6 +209,9 @@ kept honest about what is understood and what is not.
   hypotheses that turned out wrong, and exactly where association is stuck.
 * **[docs/firmware-blob.md](docs/firmware-blob.md)** — what the blob is, how it
   was obtained, where it goes, how the build guard works.
+* **[docs/wireless-usage.md](docs/wireless-usage.md)** — how to drive the
+  wireless as it stands, what the scan results actually mean, and the honest
+  list of what remains.
 * **[docs/sd-card-layout.md](docs/sd-card-layout.md)** — SD card structure and
   bring-up commands.
 * **[docs/touchscreen-calibration.md](docs/touchscreen-calibration.md)**
