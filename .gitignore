@@ -156,3 +156,20 @@ x509.genkey
 
 # Documentation toolchain
 sphinx_*/
+
+#
+# Nintendo 3DS port
+#
+# The AR6014 firmware belongs to Nintendo and must never be committed here.
+# Extract it from your own console into firmware/ath6k/AR6014/ --
+# see docs/firmware-blob.md.
+/firmware/ath6k/
+*.bin
+
+# Build products and working files kept next to the tree during bring-up
+/rootfs.cpio*
+/zImage*
+/vmlinux*
+/System.map
+/*.dtb*
+/.config.bak*
