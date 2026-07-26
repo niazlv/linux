@@ -142,4 +142,13 @@ struct ctr_sdhc {
 	struct mmc_data *data;
 
 	struct sg_mapping_iter sg_miter;
+
+	/* software watchdog: fail a request that never completes instead of
+	 * hanging mmc_wait_for_req_done forever */
+	struct timer_list timeout_timer;
+
+	/* card-irq safety net, see sdio_poll_ms */
+	struct timer_list sdio_timer;
+	unsigned int sdio_irq_count;	/* hardware card irqs actually seen */
+	bool sdio_irq_on;		/* card irq currently unmasked */
 };

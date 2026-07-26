@@ -71,7 +71,29 @@ static void ctr_i2c_write_scl(struct ctr_i2c *i2c, u16 scl)
 
 static int ctr_i2c_wait_busy(struct ctr_i2c *i2c)
 {
-	long res = wait_event_interruptible_timeout(
+	long res;
+
+	/*
+	 * Panic context -- the ttySC0 kernel console flushing an oops trace
+	 * with IRQs disabled. The completion IRQ (ctr_i2c_irq) will never run
+	 * and we must not sleep, so busy-poll the BUSY bit instead; it clears
+	 * in hardware regardless of whether the IRQ is serviced. A byte takes
+	 * ~100 us on the wire, so 20 ms is a generous bound that still keeps
+	 * a dead bus from freezing the panic path for long.
+	 * (No in_atomic() here: without CONFIG_PREEMPT_COUNT it lies.)
+	 */
+	if (irqs_disabled() || oops_in_progress) {
+		unsigned int i;
+
+		for (i = 0; i < 20000; i++) {
+			if (!(ctr_i2c_read_cnt(i2c) & I2C_CNT_BUSY))
+				return 0;
+			udelay(1);
+		}
+		return -ETIMEDOUT;
+	}
+
+	res = wait_event_interruptible_timeout(
 		i2c->wq, !(ctr_i2c_read_cnt(i2c) & I2C_CNT_BUSY),
 		CTR_I2C_TIMEOUT);
 
@@ -177,8 +199,11 @@ static u32 ctr_i2c_functionality(struct i2c_adapter *adap)
 }
 
 static const struct i2c_algorithm ctr_i2c_algo = {
-	.master_xfer	= ctr_i2c_master_xfer,
-	.functionality	= ctr_i2c_functionality,
+	.master_xfer		= ctr_i2c_master_xfer,
+	/* same routine works in atomic context: ctr_i2c_wait_busy() busy-polls
+	 * instead of sleeping when IRQs are off (panic console path). */
+	.master_xfer_atomic	= ctr_i2c_master_xfer,
+	.functionality		= ctr_i2c_functionality,
 };
 
 static irqreturn_t ctr_i2c_irq(int irq, void *data)
