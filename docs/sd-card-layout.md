@@ -55,6 +55,31 @@ console=ttySC0,115200 console=tty0 keep_bootcon fbcon=rotate:1 fbcon=font:VGA8x8
 Without that hardware everything still works on the built-in screen; you only
 lose the ability to capture logs from a machine that has locked up.
 
+## Debian rootfs
+
+Buildroot is what boots by default, but a **Debian armel** image on the card is
+used for anything that needs a real userspace. It lives as a plain image file
+and is mounted as a loop/virtio device:
+
+```
+/linux/debian.img              Debian armel filesystem image
+/linux/debian.sh               helper that mounts it and switches root into it
+```
+
+Note the architecture: **armel**, soft-float, ARMv5TE baseline. Debian *armhf*
+targets ARMv7 and its binaries die with `Illegal instruction` on this ARM11.
+That is the single most common way to waste an afternoon here.
+
+## The card is writable
+
+Linux mounts the SD card read-write, which is what makes it convenient — you
+can drop a module on it from the running system. It also means an unclean
+power-off leaves the FAT inconsistent.
+
+See the warnings at the end of this file, and the one in the project README
+about NAND: the ARM9-side firmware can expose the console's own NAND to Linux,
+and mounting *that* writable is how consoles get bricked.
+
 ## Writing to the card
 
 Two things worth knowing, both learned the hard way:
