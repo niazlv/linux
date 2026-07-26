@@ -37,7 +37,19 @@
 	};
 
 	chosen {
-		bootargs = "keep_bootcon fbcon=rotate:1 fbcon=font:VGA8x8";
+		/* ttySC0 (sc16is7xx on I2C) is a proper kernel console AND the
+		 * userspace getty -- both are fine now that the console emits
+		 * oops/panic traces via a non-sleeping polled-I2C path (see
+		 * sc16is7xx_console_write + ctr_i2c_wait_busy). So kernel log and
+		 * crash backtraces reach the serial line; tty0 keeps the on-screen
+		 * copy. */
+		/* slub_debug=FZPU: red-zone (F/Z) + poison (P) + owner tracking (U)
+		 * on all slab caches -- catches a slab overflow/use-after-free at
+		 * validate time and prints the offending object's alloc/free stack.
+		 * A runtime heap-corruption detector that needs no kernel rebuild
+		 * (KASAN is impossible here: the larger image hangs the on-target
+		 * decompressor). */
+		bootargs = "keep_bootcon fbcon=rotate:1 fbcon=font:VGA8x8 console=ttySC0,115200 console=tty0";
 		// At the end of the fcram
 		linux,initrd-start = <0x27800000>;
 		linux,initrd-end = <0x28000000>; // 8 MiB

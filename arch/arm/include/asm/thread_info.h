@@ -13,15 +13,16 @@
 #include <asm/fpstate.h>
 #include <asm/page.h>
 
-#ifdef CONFIG_KASAN
 /*
- * KASan uses a lot of extra stack space so the thread size order needs to
- * be increased.
+ * 3DS: force 16 KiB kernel stacks (order 2) instead of the ARM default 8 KiB.
+ * The ported ath6kl wifi stack has deep call chains with fat frames
+ * (ar6000_ioctl alone is ~1.8 KiB per .su) and this config has neither
+ * VMAP_STACK (no guard page) nor DEBUG_STACKOVERFLOW, so an 8 KiB overflow
+ * silently corrupts the adjacent thread's memory -- exactly matching the
+ * random-victim heap corruption seen during wifi scans (n_tty, unix_sock,
+ * sched, fsnotify). KASan already bumps this to 2 for the same reason.
  */
 #define THREAD_SIZE_ORDER	2
-#else
-#define THREAD_SIZE_ORDER	1
-#endif
 #define THREAD_SIZE		(PAGE_SIZE << THREAD_SIZE_ORDER)
 #define THREAD_START_SP		(THREAD_SIZE - 8)
 
