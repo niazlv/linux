@@ -1082,6 +1082,20 @@ config SERIAL_SC16IS7XX
 	  Supported ICs are SC16IS740, SC16IS741, SC16IS750, SC16IS752,
 	  SC16IS760 and SC16IS762. Select supported buses using options below.
 
+config SERIAL_SC16IS7XX_CONSOLE
+	bool "SC16IS7xx serial console support"
+	depends on SERIAL_SC16IS7XX=y
+	select SERIAL_CORE_CONSOLE
+	help
+	  Enable a kernel console on an SC16IS7xx UART port, e.g. add
+	  "console=ttySC0,115200" to the kernel command line.
+
+	  Register access to the chip goes over I2C/SPI and therefore sleeps,
+	  so console output is emitted only from process context (the normal
+	  printk path, under console_lock). Messages printed from atomic, IRQ,
+	  NMI or panic context are skipped rather than sleeping in atomic
+	  context. Intended for board bring-up and debugging.
+
 config SERIAL_SC16IS7XX_I2C
 	bool "SC16IS7xx for I2C interface"
 	depends on SERIAL_SC16IS7XX

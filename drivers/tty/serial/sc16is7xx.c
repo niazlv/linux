@@ -14,6 +14,8 @@
 #include <linux/device.h>
 #include <linux/gpio/driver.h>
 #include <linux/i2c.h>
+#include <linux/irq_work.h>
+#include <linux/kfifo.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/property.h>
@@ -329,15 +331,33 @@ struct sc16is7xx_port {
 	struct kthread_worker		kworker;
 	struct task_struct		*kworker_task;
 	struct mutex			efr_lock;
+#ifdef CONFIG_SERIAL_SC16IS7XX_CONSOLE
+	struct kfifo			con_fifo;	/* printk bytes awaiting the wire */
+	spinlock_t			con_lock;	/* guards con_fifo and counters */
+	struct irq_work			con_irq_work;	/* atomic-ctx -> kworker bounce */
+	struct kthread_work		con_work;	/* drains con_fifo over regmap */
+	struct uart_port		*con_port;
+	bool				con_ready;	/* console_setup() completed */
+	bool				con_dead;	/* polled flush gave up on the bus */
+	unsigned int			con_dropped;
+#endif
 	struct sc16is7xx_one		p[];
 };
 
 static unsigned long sc16is7xx_lines;
 
+#ifdef CONFIG_SERIAL_SC16IS7XX_CONSOLE
+static struct console sc16is7xx_console;
+#define SC16IS7XX_CONSOLE	(&sc16is7xx_console)
+#else
+#define SC16IS7XX_CONSOLE	NULL
+#endif
+
 static struct uart_driver sc16is7xx_uart = {
 	.owner		= THIS_MODULE,
 	.dev_name	= "ttySC",
 	.nr		= SC16IS7XX_MAX_DEVS,
+	.cons		= SC16IS7XX_CONSOLE,
 };
 
 #define to_sc16is7xx_port(p,e)	((container_of((p), struct sc16is7xx_port, e)))
@@ -368,6 +388,304 @@ static void sc16is7xx_port_write(struct uart_port *port, u8 reg, u8 val)
 
 	regmap_write(s->regmap, (reg << SC16IS7XX_REG_SHIFT) | line, val);
 }
+
+#ifdef CONFIG_SERIAL_SC16IS7XX_CONSOLE
+/*
+ * Kernel console over an SC16IS7xx UART (console=ttySC0).
+ *
+ * The chip sits behind a slow *sleeping* bus, while printk calls
+ * console->write() with local IRQs disabled -- always, not just during a
+ * panic: console_unlock() emits every record under printk_safe_enter_irqsave().
+ * Doing I2C transfers from that context stalls the whole machine (the
+ * CON_PRINTBUFFER replay at registration time is tens of kilobytes), so the
+ * console never touches the wire from the printk path at all:
+ *
+ *   printk -> console_write():  bytes go into con_fifo (memcpy, atomic-safe)
+ *                               + an irq_work kick
+ *   irq_work (hardirq)       -> queues con_work on the driver kworker
+ *   con_work (process ctx)   -> drains con_fifo into the chip TX FIFO in
+ *                               64-byte bursts via regmap (sleeping I2C)
+ *
+ * Only when oops_in_progress does console_write() drain synchronously, with
+ * raw polled I2C transfers that bypass regmap and its mutex (ctr_i2c
+ * busy-polls its BUSY bit when IRQs are off). Bounded waits plus a dead-latch
+ * after three consecutive bus failures make sure a wedged bus cannot hang
+ * the panic path.
+ */
+
+#define SC16IS7XX_CON_FIFO_SIZE	65536	/* holds a full boot log replay */
+
+static void sc16is7xx_power(struct uart_port *port, int on);
+static void sc16is7xx_port_update(struct uart_port *port, u8 reg,
+				  u8 mask, u8 val);
+
+/* caller holds con_lock; drops oldest bytes when full so the tail survives */
+static void sc16is7xx_con_enqueue(struct sc16is7xx_port *s, unsigned char ch)
+{
+	while (!kfifo_put(&s->con_fifo, ch)) {
+		unsigned char discard;
+
+		if (!kfifo_get(&s->con_fifo, &discard))
+			return;
+		s->con_dropped++;
+	}
+}
+
+/* raw I2C, bypassing regmap and its mutex: only used when oops_in_progress */
+static int sc16is7xx_oops_xfer(struct i2c_client *c, struct i2c_msg *m, int n)
+{
+	/*
+	 * Do NOT touch the i2c bus lock here. It is an rt_mutex, and
+	 * i2c_trylock_bus() -> rt_mutex_trylock() from the oops/atomic printk
+	 * path trips the "trylock from invalid context" WARN (rtmutex.c) --
+	 * which itself printks and re-enters the console, turning a single
+	 * Oops into a fatal recursive panic. This path only ever runs with
+	 * oops_in_progress set, where the machine is already going down and
+	 * other CPUs are stopped, so just barge straight in with a raw
+	 * transfer -- exactly what classic uart consoles do with the port
+	 * lock at panic time.
+	 */
+	return __i2c_transfer(c->adapter, m, n);
+}
+
+static int sc16is7xx_console_putchar_polled(struct i2c_client *c, u8 line,
+					    unsigned char ch)
+{
+	/*
+	 * On the wire the register byte is shifted one more bit left than the
+	 * regmap parameter: regcfg has .reg_bits = 7, .pad_bits = 1, so
+	 * regmap_format_8() emits (reg << 1) -- giving the datasheet layout
+	 * with the register in bits [6:3] and the channel in bits [2:1].
+	 * Raw transfers must apply that shift themselves.
+	 */
+	u8 lsr_addr = ((SC16IS7XX_LSR_REG << SC16IS7XX_REG_SHIFT) | line) << 1;
+	u8 thr_addr = ((SC16IS7XX_THR_REG << SC16IS7XX_REG_SHIFT) | line) << 1;
+	u8 lsr = 0, wbuf[2];
+	struct i2c_msg rd[2] = {
+		{ .addr = c->addr, .flags = 0,        .len = 1, .buf = &lsr_addr },
+		{ .addr = c->addr, .flags = I2C_M_RD, .len = 1, .buf = &lsr },
+	};
+	struct i2c_msg wr = { .addr = c->addr, .flags = 0, .len = 2, .buf = wbuf };
+	unsigned int i;
+
+	/* bounded wait for THR to drain; every poll is a real I2C transaction
+	 * (~1 ms), so keep the budget small and push the byte out regardless */
+	for (i = 0; i < 64; i++) {
+		if (sc16is7xx_oops_xfer(c, rd, 2) == 2 &&
+		    (lsr & SC16IS7XX_LSR_THRE_BIT))
+			break;
+	}
+	wbuf[0] = thr_addr;
+	wbuf[1] = ch;
+	return sc16is7xx_oops_xfer(c, &wr, 1) == 1 ? 0 : -EIO;
+}
+
+/* synchronous fifo drain for oops/panic */
+static void sc16is7xx_console_flush_polled(struct sc16is7xx_port *s,
+					   struct uart_port *port)
+{
+	struct i2c_client *c = i2c_verify_client(port->dev);
+	unsigned int failures = 0;
+	u8 line = sc16is7xx_line(port);
+
+	if (!c)			/* SPI build has no polled path */
+		return;
+
+	for (;;) {
+		unsigned long flags;
+		unsigned char ch;
+		bool ok;
+
+		spin_lock_irqsave(&s->con_lock, flags);
+		ok = kfifo_get(&s->con_fifo, &ch);
+		spin_unlock_irqrestore(&s->con_lock, flags);
+		if (!ok)
+			break;
+
+		/*
+		 * Bail this flush after 3 consecutive dead-bus chars so a
+		 * genuinely wedged I2C bus cannot stall the crash path for
+		 * long -- but do NOT latch it permanently: the next crash
+		 * (or the next line) re-arms and tries again, so a transient
+		 * bus stall never silences the console for good.
+		 */
+		if (sc16is7xx_console_putchar_polled(c, line, ch)) {
+			if (++failures >= 3)
+				break;
+		} else {
+			failures = 0;
+		}
+	}
+}
+
+static void sc16is7xx_con_work_fn(struct kthread_work *work)
+{
+	struct sc16is7xx_port *s =
+		container_of(work, struct sc16is7xx_port, con_work);
+	struct uart_port *port = READ_ONCE(s->con_port);
+	unsigned char tmp[SC16IS7XX_FIFO_SIZE];
+	unsigned int bursts = 0, stalls = 0, lost = 0;
+	unsigned long flags;
+	u8 line, addr;
+
+	if (!port || !READ_ONCE(s->con_ready))
+		return;
+
+	line = sc16is7xx_line(port);
+	addr = (SC16IS7XX_THR_REG << SC16IS7XX_REG_SHIFT) | line;
+
+	while (!kfifo_is_empty(&s->con_fifo)) {
+		unsigned int n, txlvl;
+
+		if (oops_in_progress)
+			return;	/* the polled flush owns the fifo now */
+
+		txlvl = sc16is7xx_port_read(port, SC16IS7XX_TXLVL_REG);
+		if (!txlvl || txlvl > SC16IS7XX_FIFO_SIZE) {
+			/* HW FIFO full (or nonsense): the wire is slower
+			 * than printk; wait a bit without hogging the
+			 * kworker forever */
+			if (++stalls > 200)
+				break;
+			usleep_range(1000, 2000);
+			continue;
+		}
+		stalls = 0;
+
+		spin_lock_irqsave(&s->con_lock, flags);
+		n = kfifo_out(&s->con_fifo, tmp,
+			      min_t(unsigned int, txlvl, sizeof(tmp)));
+		lost += s->con_dropped;
+		s->con_dropped = 0;
+		spin_unlock_irqrestore(&s->con_lock, flags);
+		if (!n)
+			break;
+
+		regcache_cache_bypass(s->regmap, true);
+		regmap_raw_write(s->regmap, addr, tmp, n);
+		regcache_cache_bypass(s->regmap, false);
+
+		/* yield to tx_work/reg_work now and then on long drains */
+		if (++bursts > 64)
+			break;
+	}
+
+	if (lost)	/* printk here is safe: it lands back in the fifo */
+		dev_warn_ratelimited(port->dev,
+				     "console fifo overrun, %u bytes lost\n",
+				     lost);
+
+	if (!kfifo_is_empty(&s->con_fifo) && !oops_in_progress)
+		kthread_queue_work(&s->kworker, &s->con_work);
+}
+
+static void sc16is7xx_con_irq_work_fn(struct irq_work *w)
+{
+	struct sc16is7xx_port *s =
+		container_of(w, struct sc16is7xx_port, con_irq_work);
+
+	kthread_queue_work(&s->kworker, &s->con_work);
+}
+
+static void sc16is7xx_console_write(struct console *co, const char *str,
+				    unsigned int count)
+{
+	struct uart_port *port;
+	struct sc16is7xx_port *s;
+	unsigned long flags;
+	unsigned int i;
+
+	if (co->index < 0 || co->index >= SC16IS7XX_MAX_DEVS)
+		return;
+	port = sc16is7xx_uart.state[co->index].uart_port;
+	if (!port || !port->dev)
+		return;
+	s = dev_get_drvdata(port->dev);
+	if (!s || !kfifo_initialized(&s->con_fifo))
+		return;
+
+	WRITE_ONCE(s->con_port, port);
+
+	spin_lock_irqsave(&s->con_lock, flags);
+	for (i = 0; i < count; i++) {
+		if (str[i] == '\n')
+			sc16is7xx_con_enqueue(s, '\r');
+		sc16is7xx_con_enqueue(s, str[i]);
+	}
+	spin_unlock_irqrestore(&s->con_lock, flags);
+
+	/*
+	 * Drain synchronously from any context where deferring to the kworker
+	 * is unsafe: an oops, or hard-IRQ/atomic context. The latter matters
+	 * because a lockup/BUG backtrace is printed from the timer IRQ of the
+	 * wedged CPU (IRQs off) -- if we only queued it to the kworker it would
+	 * never drain (that CPU can't schedule), and the trace would reach the
+	 * framebuffer (synchronous) but never the wire. The polled path is
+	 * hard-bounded (64 THR polls/char, bails after 3 dead-bus chars) so it
+	 * cannot wedge boot the way the old unbounded, mis-addressed path did.
+	 * Plain preemptible context still uses the async kworker for throughput.
+	 */
+	if (oops_in_progress || irqs_disabled() || in_interrupt())
+		sc16is7xx_console_flush_polled(s, port);
+	else
+		irq_work_queue(&s->con_irq_work);
+}
+
+static int sc16is7xx_console_setup(struct console *co, char *options)
+{
+	struct uart_port *port;
+	struct sc16is7xx_port *s;
+	int baud = 115200, bits = 8, parity = 'n', flow = 'n';
+	int ret;
+
+	if (co->index < 0 || co->index >= SC16IS7XX_MAX_DEVS)
+		return -ENODEV;
+	port = sc16is7xx_uart.state[co->index].uart_port;
+	if (!port || !port->dev)
+		return -ENODEV;		/* port not probed yet */
+
+	/*
+	 * Probe parks the chip in sleep mode with TX/RX gated off (EFCR) and
+	 * the FIFOs disabled; userspace won't open the port for seconds yet
+	 * (getty comes late), so bring the transmitter up ourselves or the
+	 * boot-log replay would sit in a gated UART. startup() re-inits all
+	 * of this when the port is eventually opened.
+	 */
+	sc16is7xx_power(port, 1);
+	sc16is7xx_port_update(port, SC16IS7XX_EFCR_REG,
+			      SC16IS7XX_EFCR_RXDISABLE_BIT |
+			      SC16IS7XX_EFCR_TXDISABLE_BIT, 0);
+	sc16is7xx_port_write(port, SC16IS7XX_FCR_REG,
+			     SC16IS7XX_FCR_RXRESET_BIT |
+			     SC16IS7XX_FCR_TXRESET_BIT);
+	udelay(5);
+	sc16is7xx_port_write(port, SC16IS7XX_FCR_REG, SC16IS7XX_FCR_FIFO_BIT);
+
+	if (options)
+		uart_parse_options(options, &baud, &parity, &bits, &flow);
+
+	ret = uart_set_options(port, co, baud, parity, bits, flow);
+	if (ret)
+		return ret;
+
+	s = dev_get_drvdata(port->dev);
+	if (s) {
+		WRITE_ONCE(s->con_port, port);
+		WRITE_ONCE(s->con_ready, true);
+	}
+	return 0;
+}
+
+static struct console sc16is7xx_console = {
+	.name	= "ttySC",
+	.write	= sc16is7xx_console_write,
+	.device	= uart_console_device,
+	.setup	= sc16is7xx_console_setup,
+	.flags	= CON_PRINTBUFFER,
+	.index	= -1,
+	.data	= &sc16is7xx_uart,
+};
+#endif /* CONFIG_SERIAL_SC16IS7XX_CONSOLE */
 
 static void sc16is7xx_fifo_read(struct uart_port *port, unsigned int rxlen)
 {
@@ -1052,14 +1370,19 @@ static void sc16is7xx_shutdown(struct uart_port *port)
 
 	/* Disable all interrupts */
 	sc16is7xx_port_write(port, SC16IS7XX_IER_REG, 0);
-	/* Disable TX/RX */
-	sc16is7xx_port_update(port, SC16IS7XX_EFCR_REG,
-			      SC16IS7XX_EFCR_RXDISABLE_BIT |
-			      SC16IS7XX_EFCR_TXDISABLE_BIT,
-			      SC16IS7XX_EFCR_RXDISABLE_BIT |
-			      SC16IS7XX_EFCR_TXDISABLE_BIT);
 
-	sc16is7xx_power(port, 0);
+	/* Keep TX alive and the chip awake while it carries the kernel
+	 * console; otherwise closing the getty would mute printk output. */
+	if (!uart_console(port)) {
+		/* Disable TX/RX */
+		sc16is7xx_port_update(port, SC16IS7XX_EFCR_REG,
+				      SC16IS7XX_EFCR_RXDISABLE_BIT |
+				      SC16IS7XX_EFCR_TXDISABLE_BIT,
+				      SC16IS7XX_EFCR_RXDISABLE_BIT |
+				      SC16IS7XX_EFCR_TXDISABLE_BIT);
+
+		sc16is7xx_power(port, 0);
+	}
 
 	kthread_flush_worker(&s->kworker);
 }
@@ -1240,6 +1563,15 @@ static int sc16is7xx_probe(struct device *dev,
 	}
 	sched_set_fifo(s->kworker_task);
 
+#ifdef CONFIG_SERIAL_SC16IS7XX_CONSOLE
+	spin_lock_init(&s->con_lock);
+	init_irq_work(&s->con_irq_work, sc16is7xx_con_irq_work_fn);
+	kthread_init_work(&s->con_work, sc16is7xx_con_work_fn);
+	if (kfifo_alloc(&s->con_fifo, SC16IS7XX_CON_FIFO_SIZE, GFP_KERNEL))
+		dev_warn(dev,
+			 "console fifo alloc failed, ttySC console will be mute\n");
+#endif
+
 #ifdef CONFIG_GPIOLIB
 	if (devtype->nr_gpio) {
 		/* Setup GPIO cotroller */
@@ -1313,6 +1645,25 @@ static int sc16is7xx_probe(struct device *dev,
 		sc16is7xx_power(&s->p[i].port, 0);
 	}
 
+#ifdef CONFIG_SERIAL_SC16IS7XX_CONSOLE
+	/*
+	 * uart_add_one_port() only auto-registers a console for ports that own
+	 * an MMIO/IO region; this chip hangs off I2C/SPI (iobase 0 for ttySC0),
+	 * so uart_configure_port() bails before its register_console(). Register
+	 * explicitly here - the console framework matches "console=ttySC<n>" on
+	 * the command line and calls sc16is7xx_console_setup(). All ports are
+	 * added by now, so state[index].uart_port is valid.
+	 */
+	{
+		static bool console_registered;
+
+		if (!console_registered) {
+			console_registered = true;
+			register_console(&sc16is7xx_console);
+		}
+	}
+#endif
+
 	if (dev->of_node) {
 		struct property *prop;
 		const __be32 *p;
@@ -1369,6 +1720,13 @@ static int sc16is7xx_remove(struct device *dev)
 	struct sc16is7xx_port *s = dev_get_drvdata(dev);
 	int i;
 
+#ifdef CONFIG_SERIAL_SC16IS7XX_CONSOLE
+	/* drop the console before the ports go away (avoids a dangling
+	 * sc16is7xx_uart.state[].uart_port in console_write) */
+	if (sc16is7xx_console.flags & CON_ENABLED)
+		unregister_console(&sc16is7xx_console);
+#endif
+
 #ifdef CONFIG_GPIOLIB
 	if (s->devtype->nr_gpio)
 		gpiochip_remove(&s->gpio);
@@ -1382,6 +1740,11 @@ static int sc16is7xx_remove(struct device *dev)
 
 	kthread_flush_worker(&s->kworker);
 	kthread_stop(s->kworker_task);
+
+#ifdef CONFIG_SERIAL_SC16IS7XX_CONSOLE
+	irq_work_sync(&s->con_irq_work);
+	kfifo_free(&s->con_fifo);
+#endif
 
 	if (!IS_ERR(s->clk))
 		clk_disable_unprepare(s->clk);

@@ -2887,7 +2887,15 @@ void register_console(struct console *newcon)
 		 */
 		exclusive_console = newcon;
 		exclusive_console_stop_seq = console_seq;
-		console_seq = syslog_seq;
+		/*
+		 * Replay from the oldest record still in the ring buffer,
+		 * not from syslog_seq: an early-started syslog reader (e.g.
+		 * klogd from rcS) advances syslog_seq past the entire boot
+		 * log, which leaves a late-registering console (ttySC0 on
+		 * I2C, probed ~13 s in) with an empty replay. Upstream later
+		 * made this very change.
+		 */
+		console_seq = prb_first_valid_seq(prb);
 		logbuf_unlock_irqrestore(flags);
 	}
 	console_unlock();
